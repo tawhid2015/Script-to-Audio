@@ -1,0 +1,6 @@
+{
+  "name": "Kotha",
+  "description": "Long-form Bangla script to natural human-like speech studio with an Adobe Audition-style waveform controller, bidirectional text-audio sync, and auto-saved session history.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

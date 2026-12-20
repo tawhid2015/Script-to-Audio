@@ -1,0 +1,344 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-serif-brand: "Fraunces", Georgia, serif;
+  --font-display: "Plus Jakarta Sans", "Hind Siliguri", ui-sans-serif, system-ui, sans-serif;
+  --font-bangla: "Hind Siliguri", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  :root {
+    color-scheme: light;
+    --chassis-bg: #e4e1d9;
+    --chassis-surface: #f2f0ea;
+    --chassis-surface-alt: #e9e6de;
+    --chassis-border: #d7d2c6;
+    --chassis-text: #2c2924;
+    --chassis-muted: #706a5f;
+    --amber-accent: #f28f22;
+    --amber-deep: #d97008;
+    --screen-top: #f2cd7b;
+    --screen-mid: #e6b759;
+    --screen-bot: #d49d3c;
+  }
+
+  .dark {
+    color-scheme: dark;
+    --chassis-bg: #171614;
+    --chassis-surface: #23211e;
+    --chassis-surface-alt: #1b1a17;
+    --chassis-border: #38342e;
+    --chassis-text: #ede9e0;
+    --chassis-muted: #9e9688;
+    --amber-accent: #f59a2e;
+    --amber-deep: #d97706;
+    --screen-top: #3e2e10;
+    --screen-mid: #2f220a;
+    --screen-bot: #221807;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--chassis-bg);
+    color: var(--chassis-text);
+    font-family: var(--font-display);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+/* Subtle analog micro-grain studio desk backdrop */
+.studio-desk {
+  background-color: var(--chassis-bg);
+  background-image:
+    radial-gradient(rgba(80, 68, 48, 0.045) 1px, transparent 0),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.35) 0%, rgba(0, 0, 0, 0.03) 100%);
+  background-size: 3px 3px, 100% 100%;
+}
+
+.dark .studio-desk {
+  background-image:
+    radial-gradient(rgba(255, 232, 185, 0.03) 1px, transparent 0),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.025) 0%, rgba(0, 0, 0, 0.25) 100%);
+}
+
+/* Sculpted analog hardware panel card */
+.hardware-panel {
+  background: linear-gradient(180deg, #f6f4ef 0%, #efece4 100%);
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  box-shadow:
+    0 14px 32px -12px rgba(60, 50, 34, 0.16),
+    0 3px 8px -2px rgba(60, 50, 34, 0.07),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    inset 0 -1px 0 rgba(160, 148, 128, 0.16);
+}
+
+.dark .hardware-panel {
+  background: linear-gradient(180deg, #272521 0%, #201e1b 100%);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  box-shadow:
+    0 16px 36px -12px rgba(0, 0, 0, 0.58),
+    0 3px 10px -2px rgba(0, 0, 0, 0.4),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.45);
+}
+
+/* Recessed backlit amber CRT/phosphor monitor frame */
+.amber-screen {
+  background: linear-gradient(180deg, #f4d284 0%, #eab95c 52%, #d59c39 100%);
+  border: 1px solid #b88530;
+  box-shadow:
+    inset 0 3px 12px rgba(84, 51, 0, 0.28),
+    inset 0 -2px 6px rgba(255, 236, 179, 0.35),
+    0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+.dark .amber-screen {
+  background: linear-gradient(180deg, #3b2a0d 0%, #2c1f08 55%, #1e1505 100%);
+  border: 1px solid #5c4217;
+  box-shadow:
+    inset 0 3px 14px rgba(0, 0, 0, 0.62),
+    inset 0 -1px 4px rgba(245, 166, 35, 0.15),
+    0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+/* Physical tactile cream button */
+.hw-btn {
+  background: linear-gradient(180deg, #faf9f6 0%, #ece9e1 100%);
+  color: #35312a;
+  border: 1px solid rgba(190, 183, 168, 0.55);
+  box-shadow:
+    0 4px 10px -2px rgba(60, 50, 34, 0.14),
+    0 1px 2px rgba(60, 50, 34, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  transition: transform 100ms ease, box-shadow 120ms ease, background 120ms ease;
+}
+
+.hw-btn:hover:not(:disabled) {
+  background: linear-gradient(180deg, #ffffff 0%, #f1eee7 100%);
+  box-shadow:
+    0 5px 12px -2px rgba(60, 50, 34, 0.18),
+    0 1px 3px rgba(60, 50, 34, 0.1),
+    inset 0 1px 0 #ffffff;
+}
+
+.hw-btn:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow:
+    0 1px 3px rgba(60, 50, 34, 0.12),
+    inset 0 1px 2px rgba(60, 50, 34, 0.12);
+}
+
+.dark .hw-btn {
+  background: linear-gradient(180deg, #322f2a 0%, #26231f 100%);
+  color: #e9e4d9;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow:
+    0 4px 10px -2px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.09);
+}
+
+.dark .hw-btn:hover:not(:disabled) {
+  background: linear-gradient(180deg, #3b3731 0%, #2d2a25 100%);
+}
+
+.dark .hw-btn:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.45);
+}
+
+/* Signature tangerine/amber primary hardware button */
+.hw-btn-amber {
+  background: linear-gradient(180deg, #ffab42 0%, #f08214 100%);
+  color: #2b1400;
+  border: 1px solid #d46d06;
+  box-shadow:
+    0 6px 14px -3px rgba(235, 126, 16, 0.42),
+    0 2px 4px rgba(120, 60, 0, 0.18),
+    inset 0 1px 0 rgba(255, 232, 195, 0.72);
+  transition: transform 100ms ease, box-shadow 120ms ease, filter 120ms ease;
+}
+
+.hw-btn-amber:hover:not(:disabled) {
+  filter: brightness(1.04);
+  box-shadow:
+    0 7px 16px -3px rgba(235, 126, 16, 0.5),
+    0 2px 5px rgba(120, 60, 0, 0.2),
+    inset 0 1px 0 rgba(255, 240, 210, 0.8);
+}
+
+.hw-btn-amber:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow:
+    0 2px 6px rgba(235, 126, 16, 0.3),
+    inset 0 2px 4px rgba(140, 65, 0, 0.28);
+}
+
+/* Small glowing orange ON bevel toggle (matches screenshot's ON switches) */
+.hw-on-switch {
+  background: linear-gradient(180deg, #ffb44f 0%, #f18c1f 100%);
+  color: #361a00;
+  border: 1px solid #cf720d;
+  box-shadow:
+    0 3px 8px -2px rgba(235, 132, 18, 0.45),
+    inset 0 1px 0 rgba(255, 238, 200, 0.78);
+}
+
+.hw-off-switch {
+  background: linear-gradient(180deg, #f3f1ec 0%, #e4e0d8 100%);
+  color: #8c867a;
+  border: 1px solid #ccc6b9;
+  box-shadow: inset 0 1px 2px rgba(60, 50, 34, 0.08);
+}
+
+.dark .hw-off-switch {
+  background: linear-gradient(180deg, #272420 0%, #1f1d1a 100%);
+  color: #7d7669;
+  border: 1px solid #3c3730;
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.4);
+}
+
+/* Recessed script well */
+.hw-well {
+  background-color: #faf9f6;
+  border: 1px solid #ded9ce;
+  box-shadow: inset 0 1px 4px rgba(60, 50, 34, 0.05);
+}
+
+.dark .hw-well {
+  background-color: #191815;
+  border: 1px solid #35312b;
+  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+/* Amber feature tag chip inside folder tabs (explicitly modeled after screenshot) */
+.amber-tab-tag {
+  background: linear-gradient(180deg, #f9d17b 0%, #efb84b 100%);
+  color: #4f3102;
+  border: 1px solid #dca033;
+  box-shadow: inset 0 1px 0 rgba(255, 245, 214, 0.7);
+}
+
+.dark .amber-tab-tag {
+  background: linear-gradient(180deg, #694912 0%, #4d350b 100%);
+  color: #f9d483;
+  border: 1px solid #8a601b;
+}
+
+/* Tactile bottom dock bar */
+.hw-dock {
+  background: linear-gradient(180deg, #e7e3db 0%, #dad5ca 100%);
+  border: 1px solid #c9c3b6;
+  box-shadow:
+    inset 0 2px 5px rgba(60, 50, 34, 0.14),
+    0 1px 0 rgba(255, 255, 255, 0.75);
+}
+
+.dark .hw-dock {
+  background: linear-gradient(180deg, #1b1916 0%, #141311 100%);
+  border: 1px solid #36322c;
+  box-shadow:
+    inset 0 2px 6px rgba(0, 0, 0, 0.55),
+    0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+/* Recessed rotary knob well */
+.hw-knob-body {
+  background: radial-gradient(circle at 32% 28%, #ffffff 0%, #f1efe9 56%, #ddd8ce 100%);
+  border: 1px solid rgba(175, 168, 154, 0.6);
+  box-shadow:
+    0 7px 14px -4px rgba(60, 50, 34, 0.25),
+    0 2px 4px rgba(60, 50, 34, 0.12),
+    inset 0 2px 3px rgba(255, 255, 255, 0.95);
+}
+
+.dark .hw-knob-body {
+  background: radial-gradient(circle at 32% 28%, #47423b 0%, #2d2a25 60%, #1d1b18 100%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow:
+    0 8px 16px -4px rgba(0, 0, 0, 0.6),
+    inset 0 2px 3px rgba(255, 255, 255, 0.1);
+}
+
+.hw-knob-disabled {
+  background: radial-gradient(circle at 32% 28%, #e6e3dc 0%, #d4d0c7 65%, #c5c0b6 100%);
+  border: 1px solid rgba(170, 164, 152, 0.45);
+  box-shadow: inset 0 2px 5px rgba(60, 50, 34, 0.12);
+}
+
+.dark .hw-knob-disabled {
+  background: radial-gradient(circle at 32% 28%, #262420 0%, #1d1b18 100%);
+  border: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+/* Jewel indicator LED */
+.led-amber {
+  background: radial-gradient(circle at 35% 32%, #ffd791 0%, #d97a16 58%, #6d3a04 100%);
+  box-shadow:
+    0 0 0 2px rgba(120, 88, 42, 0.2),
+    0 0 6px rgba(235, 138, 25, 0.55);
+}
+
+.led-amber-active {
+  background: radial-gradient(circle at 35% 32%, #fff2c2 0%, #ff981a 52%, #b54f00 100%);
+  box-shadow:
+    0 0 0 2px rgba(242, 143, 34, 0.28),
+    0 0 10px rgba(245, 154, 46, 0.85);
+}
+
+.font-serif-brand {
+  font-family: var(--font-serif-brand);
+}
+
+.font-bangla {
+  font-family: var(--font-bangla);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Warm analog scrollbars */
+.script-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.script-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.script-scroll::-webkit-scrollbar-thumb {
+  background: #cfc9bc;
+  border-radius: 4px;
+}
+
+.script-scroll::-webkit-scrollbar-thumb:hover {
+  background: #b5ae9e;
+}
+
+.dark .script-scroll::-webkit-scrollbar-thumb {
+  background: #423d35;
+}
+
+.dark .script-scroll::-webkit-scrollbar-thumb:hover {
+  background: #595247;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
