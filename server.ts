@@ -11,16 +11,23 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === "production";
 
-// Dedicated v1beta client for Gemini 3.8 TTS models
-const audioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: "v1beta",
-  httpOptions: {
-    headers: {
-      "User-Agent": "aistudio-build",
-    },
-  },
-});
+// Optional host-level fallback client (only used if a request does not provide x-gemini-api-key)
+const serverApiKey = process.env.GEMINI_API_KEY || "";
+const defaultAudioAi = serverApiKey
+  ? new GoogleGenAI({
+      apiKey: serverApiKey,
+      apiVersion: "v1beta",
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+    })
+  : null;
+
+function createTransientAudioClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
+    apiVersion: "v1beta",
+    httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+  });
+}
 
 const ALLOWED_VOICES = new Set([
   "Kore",
@@ -41,6 +48,8 @@ const ALLOWED_MODELS = new Set([
   "gemini-3.8-flash-lite-tts",
   "gemini-3.8-flash-tts",
 ]);
+
+const ALLOWED_BUILTIN_LOCALES = new Set(["bn", "bn-BD", "bn-IN"]);
 
 const STYLE_PROMPTS: Record<string, string> = {
   documentary:
@@ -64,6 +73,11 @@ interface TtsRequestBody {
   model?: string;
 }
 
+interface BuiltinTtsRequestBody {
+  text?: string;
+  language?: string;
+}
+
 function getEffectiveStyle(style?: string, customStyle?: string): string {
   const custom = (customStyle || "").trim().slice(0, 320);
   if (custom) {
@@ -72,7 +86,30 @@ function getEffectiveStyle(style?: string, customStyle?: string): string {
   return STYLE_PROMPTS[style || "documentary"] || STYLE_PROMPTS.documentary;
 }
 
-function extractApiErrorMessage(err: unknown): { status: number; message: string } {
+function sanitizeKeyHeader(req: Request): string {
+  const raw = req.headers["x-gemini-api-key"];
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  // Basic sanity check without logging or exposing the key
+  if (trimmed.length < 16 || trimmed.length > 256 || /\s/.test(trimmed)) return "";
+  return trimmed;
+}
+
+function extractRetrySeconds(msg: string): number | undefined {
+  const match = msg.match(/retry(?:\s+in|\s+after)?\s+(\d+(?:\.\d+)?)\s*s/i);
+  if (match) {
+    const parsed = Math.ceil(Number(match[1]));
+    if (Number.isFinite(parsed) && parsed > 0 && parsed <= 300) return parsed;
+  }
+  return undefined;
+}
+
+function extractApiErrorMessage(err: unknown): {
+  status: number;
+  message: string;
+  code: string;
+  retryAfterSec?: number;
+} {
   if (err && typeof err === "object") {
     const anyErr = err as {
       status?: number;
@@ -87,25 +124,41 @@ function extractApiErrorMessage(err: unknown): { status: number; message: string
       (typeof anyErr.error?.code === "number" && anyErr.error.code) ||
       500;
     const rawMsg = anyErr.error?.message || anyErr.message || String(err);
-    if (status === 401 || status === 403 || rawMsg.includes("API_KEY_INVALID") || rawMsg.includes("PERMISSION_DENIED")) {
+
+    if (
+      status === 401 ||
+      status === 403 ||
+      rawMsg.includes("API_KEY_INVALID") ||
+      rawMsg.includes("PERMISSION_DENIED") ||
+      rawMsg.includes("API key not valid")
+    ) {
       return {
         status: status >= 400 && status < 600 ? status : 403,
-        message: "API key rejected or missing. Please verify your key in Settings > Secrets.",
+        code: "INVALID_KEY",
+        message: "This API key appears invalid or lacks permission for Gemini TTS.",
       };
     }
-    if (status === 429 || rawMsg.includes("RESOURCE_EXHAUSTED")) {
+
+    if (status === 429 || rawMsg.includes("RESOURCE_EXHAUSTED") || /quota|rate limit/i.test(rawMsg)) {
       return {
         status: 429,
-        message: "Rate limit or quota reached while generating audio. Pausing briefly before retrying.",
+        code: "RATE_LIMIT",
+        retryAfterSec: extractRetrySeconds(rawMsg) ?? 45,
+        message: "Rate limit or quota reached for this API key.",
       };
     }
-    return { status: status >= 400 && status < 600 ? status : 500, message: rawMsg };
+
+    return {
+      status: status >= 400 && status < 600 ? status : 500,
+      code: "UPSTREAM_ERROR",
+      message: rawMsg.slice(0, 260),
+    };
   }
-  return { status: 500, message: String(err) };
+  return { status: 500, code: "UNKNOWN", message: String(err).slice(0, 260) };
 }
 
-function isRetryableStatus(status: number): boolean {
-  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+function isTransientServerStatus(status: number): boolean {
+  return status === 500 || status === 502 || status === 503 || status === 504;
 }
 
 async function sleep(ms: number): Promise<void> {
@@ -113,13 +166,14 @@ async function sleep(ms: number): Promise<void> {
 }
 
 async function synthesizeWithGeminiTts(params: {
+  client: GoogleGenAI;
   text: string;
   voice: string;
   stylePrompt: string;
   model: string;
   language: string;
 }): Promise<{ data: string; mimeType: string }> {
-  const { text, voice, stylePrompt, model, language } = params;
+  const { client, text, voice, stylePrompt, model, language } = params;
 
   const languageCandidates = [language, "bn", undefined].filter(
     (v, idx, arr) => arr.indexOf(v) === idx
@@ -130,14 +184,14 @@ async function synthesizeWithGeminiTts(params: {
   for (let langIdx = 0; langIdx < languageCandidates.length; langIdx++) {
     const langCandidate = languageCandidates[langIdx];
 
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const speechConfigItem: { voice: string; language?: string } = { voice };
         if (langCandidate) {
           speechConfigItem.language = langCandidate;
         }
 
-        const interaction = await audioAi.interactions.create({
+        const interaction = await client.interactions.create({
           model,
           input: [
             {
@@ -185,7 +239,6 @@ async function synthesizeWithGeminiTts(params: {
         lastError = err;
         const { status, message } = extractApiErrorMessage(err);
 
-        // If language code was rejected, try next language candidate immediately
         if (
           status === 400 &&
           langIdx < languageCandidates.length - 1 &&
@@ -194,10 +247,9 @@ async function synthesizeWithGeminiTts(params: {
           break;
         }
 
-        // If annotations / speech_metadata rejected on a fallback pass, abort retrying same shape
-        if (isRetryableStatus(status) && attempt < 2) {
-          const delayMs = 900 * Math.pow(2, attempt) + Math.floor(Math.random() * 350);
-          await sleep(delayMs);
+        // Only retry transient 5xx here; 429 rate-limits return immediately so client rotates to next API key fast!
+        if (isTransientServerStatus(status) && attempt < 1) {
+          await sleep(800 + Math.floor(Math.random() * 300));
           continue;
         }
 
@@ -209,6 +261,48 @@ async function synthesizeWithGeminiTts(params: {
   throw lastError || new Error("Speech synthesis failed.");
 }
 
+// Fetch real Bangla MP3 phrase from Google Translate TTS (no API key required)
+async function fetchBuiltinBanglaAudio(text: string, locale: string): Promise<Buffer> {
+  const safeLocale = ALLOWED_BUILTIN_LOCALES.has(locale) ? locale : "bn-BD";
+  const url = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(safeLocale)}&q=${encodeURIComponent(text)}`;
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const resp = await fetch(url, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+          Accept: "audio/mpeg,audio/*;q=0.9,*/*;q=0.8",
+        },
+        signal: AbortSignal.timeout(15000),
+      });
+
+      if (!resp.ok) {
+        throw new Error(`Built-in voice endpoint returned HTTP ${resp.status}`);
+      }
+
+      const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+      if (!contentType.startsWith("audio/") && !contentType.includes("octet-stream")) {
+        throw new Error("Built-in voice returned an unexpected content type.");
+      }
+
+      const arrBuf = await resp.arrayBuffer();
+      if (arrBuf.byteLength < 256) {
+        throw new Error("Built-in voice returned empty audio data.");
+      }
+      return Buffer.from(arrBuf);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) {
+        await sleep(500 * Math.pow(2, attempt));
+      }
+    }
+  }
+
+  throw lastErr || new Error("Could not reach built-in Bangla voice service.");
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: "2mb" }));
@@ -216,15 +310,56 @@ async function startServer() {
   app.get("/api/health", (_req: Request, res: Response) => {
     res.json({
       ok: true,
-      hasApiKey: Boolean(process.env.GEMINI_API_KEY),
+      builtinAvailable: true,
+      hasApiKey: Boolean(serverApiKey),
     });
   });
 
+  // Mode 1: Unlimited Built-In Bangla Voice (No API key needed!)
+  app.post("/api/tts/builtin", async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as BuiltinTtsRequestBody;
+      const text = typeof body.text === "string" ? body.text.trim() : "";
+      if (!text) {
+        res.status(400).json({ error: "Text phrase cannot be empty." });
+        return;
+      }
+      if (text.length > 220) {
+        res.status(400).json({
+          error: "Built-in phrase exceeds 220 characters. Split into shorter phrases.",
+        });
+        return;
+      }
+
+      const locale =
+        typeof body.language === "string" && ALLOWED_BUILTIN_LOCALES.has(body.language)
+          ? body.language
+          : "bn-BD";
+
+      const mp3Buffer = await fetchBuiltinBanglaAudio(text, locale);
+      res.json({
+        audioBase64: mp3Buffer.toString("base64"),
+        mimeType: "audio/mpeg",
+        engine: "builtin",
+        language: locale,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Built-in Bangla voice failed.";
+      console.error("[Builtin TTS Error]", msg);
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  // Mode 2: Gemini TTS Chunk (uses transient browser-provided x-gemini-api-key header; never stored or logged!)
   app.post("/api/tts/chunk", async (req: Request, res: Response) => {
     try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(503).json({
-          error: "Gemini API key is not configured. Please check Settings > Secrets.",
+      const userKey = sanitizeKeyHeader(req);
+      const client = userKey ? createTransientAudioClient(userKey) : defaultAudioAi;
+
+      if (!client) {
+        res.status(401).json({
+          code: "MISSING_KEY",
+          error: "Add your Gemini API key in Voice & Pacing (stored only in your browser) to use Gemini API mode.",
         });
         return;
       }
@@ -237,7 +372,7 @@ async function startServer() {
         return;
       }
       if (text.length > 3500) {
-        res.status(400).json({ error: "Text chunk exceeds 3500 characters. Split into smaller segments." });
+        res.status(400).json({ error: "Text chunk exceeds 3500 characters." });
         return;
       }
 
@@ -251,6 +386,7 @@ async function startServer() {
       const stylePrompt = getEffectiveStyle(body.style, body.customStyle);
 
       const result = await synthesizeWithGeminiTts({
+        client,
         text,
         voice,
         stylePrompt,
@@ -266,22 +402,45 @@ async function startServer() {
         language,
       });
     } catch (err) {
-      const { status, message } = extractApiErrorMessage(err);
-      console.error("[TTS Error]", status, message);
-      res.status(status).json({ error: message });
+      const { status, message, code, retryAfterSec } = extractApiErrorMessage(err);
+      console.error("[TTS Error]", status, code);
+      res.status(status).json({ error: message, code, retryAfterSec });
     }
   });
 
+  // Voice Preview (supports both Built-in and Gemini API key via x-gemini-api-key header)
   app.post("/api/tts/preview", async (req: Request, res: Response) => {
     try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(503).json({
-          error: "Gemini API key is not configured. Please check Settings > Secrets.",
+      const body = (req.body || {}) as TtsRequestBody & { engineMode?: string };
+      const sampleText =
+        typeof body.text === "string" && body.text.trim().length > 0 && body.text.trim().length <= 190
+          ? body.text.trim()
+          : "নমস্কার। কথা স্টুডিওতে আপনাকে স্বাগতম। আপনার দীর্ঘ বাংলা স্ক্রিপ্ট এখন স্বাভাবিক কণ্ঠে শোনা যাবে।";
+
+      if (body.engineMode === "builtin") {
+        const locale =
+          typeof body.language === "string" && ALLOWED_BUILTIN_LOCALES.has(body.language)
+            ? body.language
+            : "bn-BD";
+        const mp3Buffer = await fetchBuiltinBanglaAudio(sampleText, locale);
+        res.json({
+          audioBase64: mp3Buffer.toString("base64"),
+          mimeType: "audio/mpeg",
+          engine: "builtin",
         });
         return;
       }
 
-      const body = (req.body || {}) as TtsRequestBody;
+      const userKey = sanitizeKeyHeader(req);
+      const client = userKey ? createTransientAudioClient(userKey) : defaultAudioAi;
+      if (!client) {
+        res.status(401).json({
+          code: "MISSING_KEY",
+          error: "Add a Gemini API key in your browser key list first.",
+        });
+        return;
+      }
+
       const voice = typeof body.voice === "string" && ALLOWED_VOICES.has(body.voice) ? body.voice : "Kore";
       const model =
         typeof body.model === "string" && ALLOWED_MODELS.has(body.model)
@@ -291,12 +450,8 @@ async function startServer() {
         body.language === "bn-IN" || body.language === "bn-BD" ? body.language : "bn-BD";
       const stylePrompt = getEffectiveStyle(body.style, body.customStyle);
 
-      const sampleText =
-        typeof body.text === "string" && body.text.trim().length > 0 && body.text.trim().length <= 400
-          ? body.text.trim()
-          : "নমস্কার। কথা স্টুডিওতে আপনাকে স্বাগতম। আপনার দীর্ঘ বাংলা স্ক্রিপ্ট এখন স্বাভাবিক ও প্রাঞ্জল কণ্ঠে শোনা যাবে।";
-
       const result = await synthesizeWithGeminiTts({
+        client,
         text: sampleText,
         voice,
         stylePrompt,
@@ -311,9 +466,9 @@ async function startServer() {
         model,
       });
     } catch (err) {
-      const { status, message } = extractApiErrorMessage(err);
-      console.error("[TTS Preview Error]", status, message);
-      res.status(status).json({ error: message });
+      const { status, message, code, retryAfterSec } = extractApiErrorMessage(err);
+      console.error("[TTS Preview Error]", status, code);
+      res.status(status).json({ error: message, code, retryAfterSec });
     }
   });
 

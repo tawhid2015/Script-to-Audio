@@ -15,15 +15,18 @@ import {
   X,
 } from "lucide-react";
 import type {
+  ApiKeyRuntimeState,
   AudioChunkRecord,
   BanglaLocale,
   Bookmark,
+  EngineMode,
   NarrationStyleId,
   ScriptLine,
   SessionRecord,
   TimeSelection,
   TtsChunkPlan,
   TtsModelId,
+  UserApiKeyEntry,
 } from "./types";
 import {
   NARRATION_STYLES,
@@ -39,15 +42,29 @@ import {
   estimateDurationSeconds,
   formatShortTime,
   parseBanglaScript,
+  splitIntoBuiltinPhrases,
 } from "./lib/banglaChunker";
 import {
+  applyVocalWarmthDsp,
   base64ToUint8Array,
   buildMasterWavBlob,
   computePeaksFromPcm,
+  concatPcmWithPause,
   conditionChunkPcm,
+  decodeAudioBytesToPcm,
   extractPcmFromAudioBytes,
   sliceWavBlob,
 } from "./lib/wavEngine";
+import {
+  clearBrowserApiKeys,
+  loadApiPacingSec,
+  loadBrowserApiKeys,
+  loadEngineMode,
+  parseBulkApiKeys,
+  saveApiPacingSec,
+  saveBrowserApiKeys,
+  saveEngineMode,
+} from "./lib/apiKeys";
 import {
   clearAllHistory,
   computeStorageSummary,
@@ -66,6 +83,7 @@ import { AuditionDeck } from "./components/AuditionDeck";
 import { SyncedScriptPane } from "./components/SyncedScriptPane";
 import { HistoryView } from "./components/HistoryView";
 import { RotaryKnob } from "./components/RotaryKnob";
+import { ApiKeyVault } from "./components/ApiKeyVault";
 
 type DockMode = "script" | "voice" | "history";
 type DeckTab = "script" | "voice" | "markers";
@@ -150,6 +168,14 @@ export default function App() {
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [createdAt, setCreatedAt] = useState<number>(() => Date.now());
 
+  // Engine Mode: Default Mode 1 = Built-In Unlimited (no API key needed!)
+  const [engineMode, setEngineMode] = useState<EngineMode>(() => loadEngineMode());
+  const [userApiKeys, setUserApiKeys] = useState<UserApiKeyEntry[]>(() => loadBrowserApiKeys());
+  const [keyRuntimeMap, setKeyRuntimeMap] = useState<Record<string, ApiKeyRuntimeState>>({});
+  const [pacingDelaySec, setPacingDelaySec] = useState<number>(() => loadApiPacingSec());
+  const [vocalWarmth, setVocalWarmth] = useState<number>(0.55);
+  const [liveStatusNote, setLiveStatusNote] = useState<string>("");
+
   // Voice synthesis & analog knob settings
   const [voice, setVoice] = useState("Kore");
   const [style, setStyle] = useState<NarrationStyleId>("documentary");
@@ -157,8 +183,8 @@ export default function App() {
   const [language, setLanguage] = useState<BanglaLocale>("bn-BD");
   const [model, setModel] = useState<TtsModelId>("gemini-3.8-flash-lite-tts");
   const [isPreviewingVoice, setIsPreviewingVoice] = useState(false);
-  const [sentenceGapSec, setSentenceGapSec] = useState(0.12);
-  const [paragraphGapSec, setParagraphGapSec] = useState(0.28);
+  const [sentenceGapSec, setSentenceGapSec] = useState(0.14);
+  const [paragraphGapSec, setParagraphGapSec] = useState(0.32);
   const [naturalGapsEnabled, setNaturalGapsEnabled] = useState(true);
   const [autoScroll, setAutoScroll] = useState(true);
 
@@ -169,6 +195,11 @@ export default function App() {
   const [genError, setGenError] = useState<string | null>(null);
   const [currentChunkIdx, setCurrentChunkIdx] = useState<number>(-1);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
+
+  const keyCursorRef = useRef(0);
+  const keyRuntimeRef = useRef<Record<string, ApiKeyRuntimeState>>({});
+  const userApiKeysRef = useRef<UserApiKeyEntry[]>(userApiKeys);
+  userApiKeysRef.current = userApiKeys;
 
   // Audio playback & waveform state
   const [peaks, setPeaks] = useState<number[]>([]);
@@ -390,6 +421,7 @@ export default function App() {
         customStyle: string;
         language: BanglaLocale;
         model: TtsModelId;
+        engineMode: EngineMode;
         createdAt: number;
       }>
     ) => {
@@ -405,6 +437,7 @@ export default function App() {
       const curCustom = overrides?.customStyle ?? customStyle;
       const curLang = overrides?.language ?? language;
       const curModel = overrides?.model ?? model;
+      const curEngineMode = overrides?.engineMode ?? engineMode;
       const cAt = overrides?.createdAt ?? createdAt;
 
       const hasText = text.trim().length > 0;
@@ -439,6 +472,7 @@ export default function App() {
         customStyle: curCustom,
         language: curLang,
         model: curModel,
+        engineMode: curEngineMode,
         wordCount: words,
         charCount: text.length,
         lineCount: curLines.length,
@@ -480,6 +514,7 @@ export default function App() {
       customStyle,
       language,
       model,
+      engineMode,
       createdAt,
       genStatus,
       refreshSessionsList,
@@ -732,6 +767,88 @@ export default function App() {
     }
   };
 
+  const updateKeyRuntime = (id: string, patch: Partial<ApiKeyRuntimeState>) => {
+    const prev = keyRuntimeRef.current[id] || {
+      status: "ready" as const,
+      successCount: 0,
+      errorCount: 0,
+    };
+    const next: ApiKeyRuntimeState = { ...prev, ...patch };
+    keyRuntimeRef.current = { ...keyRuntimeRef.current, [id]: next };
+    setKeyRuntimeMap({ ...keyRuntimeRef.current });
+  };
+
+  const handleEngineModeChange = (nextMode: EngineMode) => {
+    setEngineMode(nextMode);
+    saveEngineMode(nextMode);
+    setGenError(null);
+    showToast(
+      nextMode === "builtin"
+        ? "Mode 1: Built-In Unlimited Bangla Voice active"
+        : "Mode 2: Gemini Multi-Key API active"
+    );
+  };
+
+  const handleAddApiKeys = (raw: string): number => {
+    const additions = parseBulkApiKeys(raw, userApiKeys);
+    if (additions.length === 0) {
+      showToast("No new valid API keys found");
+      return 0;
+    }
+    const merged = [...userApiKeys, ...additions];
+    setUserApiKeys(merged);
+    saveBrowserApiKeys(merged);
+    showToast(`Saved ${additions.length} ${additions.length === 1 ? "key" : "keys"} in this browser only`);
+    return additions.length;
+  };
+
+  const handleToggleApiKey = (id: string) => {
+    const next = userApiKeys.map((k) => (k.id === id ? { ...k, enabled: !k.enabled } : k));
+    setUserApiKeys(next);
+    saveBrowserApiKeys(next);
+    updateKeyRuntime(id, { status: "ready", cooldownUntil: undefined });
+  };
+
+  const handleDeleteApiKey = (id: string) => {
+    const next = userApiKeys.filter((k) => k.id !== id);
+    setUserApiKeys(next);
+    saveBrowserApiKeys(next);
+    const copy = { ...keyRuntimeRef.current };
+    delete copy[id];
+    keyRuntimeRef.current = copy;
+    setKeyRuntimeMap(copy);
+    showToast("API key removed from browser");
+  };
+
+  const handleClearAllApiKeys = () => {
+    setUserApiKeys([]);
+    clearBrowserApiKeys();
+    keyRuntimeRef.current = {};
+    setKeyRuntimeMap({});
+    showToast("All browser API keys cleared");
+  };
+
+  const waitAbortable = (ms: number, signal: AbortSignal): Promise<void> =>
+    new Promise((resolve, reject) => {
+      if (ms <= 0) {
+        resolve();
+        return;
+      }
+      if (signal.aborted) {
+        reject(new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      const timer = window.setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        window.clearTimeout(timer);
+        reject(new DOMException("Aborted", "AbortError"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+
   const handlePreviewVoice = async () => {
     if (isPreviewingVoice) {
       previewAudioRef.current?.pause();
@@ -741,10 +858,19 @@ export default function App() {
     setIsPreviewingVoice(true);
     setGenError(null);
     try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (engineMode === "gemini") {
+        const usable = userApiKeys.find((k) => k.enabled);
+        if (!usable) {
+          throw new Error("Add a Gemini API key in Voice & Pacing (stored only in your browser), or switch to Built-In Unlimited mode.");
+        }
+        headers["x-gemini-api-key"] = usable.key;
+      }
+
       const res = await fetch("/api/tts/preview", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ voice, style, customStyle, language, model }),
+        headers,
+        body: JSON.stringify({ engineMode, voice, style, customStyle, language, model }),
       });
       const data = (await res.json()) as {
         audioBase64?: string;
@@ -754,10 +880,19 @@ export default function App() {
       if (!res.ok || !data.audioBase64) {
         throw new Error(data.error || "Could not preview voice.");
       }
+
       const bytes = base64ToUint8Array(data.audioBase64);
-      const blob = new Blob([bytes.buffer.slice(0) as ArrayBuffer], {
-        type: data.mimeType || "audio/wav",
-      });
+      let blob: Blob;
+      if (engineMode === "builtin") {
+        const { pcm, sampleRate } = await decodeAudioBytesToPcm(bytes, SAMPLE_RATE);
+        const warm = applyVocalWarmthDsp(conditionChunkPcm(pcm, sampleRate), sampleRate, vocalWarmth);
+        blob = buildMasterWavBlob([{ pcmBuffer: warm.buffer.slice(0) as ArrayBuffer }], sampleRate).blob;
+      } else {
+        blob = new Blob([bytes.buffer.slice(0) as ArrayBuffer], {
+          type: data.mimeType || "audio/wav",
+        });
+      }
+
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
       previewAudioRef.current = audio;
@@ -778,11 +913,205 @@ export default function App() {
     }
   };
 
+  // Synthesize a single chunk using Mode 2 multi-key rotation + automatic cooldown failover
+  const synthesizeChunkWithKeyRotation = async (
+    text: string,
+    signal: AbortSignal,
+    chunkNumLabel: string
+  ): Promise<{ audioBase64: string; mimeType: string }> => {
+    let attemptsWithoutProgress = 0;
+
+    while (true) {
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+
+      const enabledKeys = userApiKeysRef.current.filter((k) => k.enabled);
+      if (enabledKeys.length === 0) {
+        throw new Error(
+          "No active Gemini API keys saved in this browser. Add key(s) in Voice & Pacing or switch to Built-In Unlimited mode."
+        );
+      }
+
+      const now = Date.now();
+      const nonInvalidKeys = enabledKeys.filter((k) => keyRuntimeRef.current[k.id]?.status !== "invalid");
+      if (nonInvalidKeys.length === 0) {
+        throw new Error("All saved Gemini API keys appear invalid. Please check or replace your keys.");
+      }
+
+      // Find next ready key round-robin
+      let chosen: UserApiKeyEntry | null = null;
+      let shortestWaitMs = Infinity;
+
+      for (let offset = 0; offset < nonInvalidKeys.length; offset++) {
+        const idx = (keyCursorRef.current + offset) % nonInvalidKeys.length;
+        const candidate = nonInvalidKeys[idx];
+        const rt = keyRuntimeRef.current[candidate.id];
+        if (rt?.status === "cooldown" && (rt.cooldownUntil || 0) > now) {
+          shortestWaitMs = Math.min(shortestWaitMs, (rt.cooldownUntil || 0) - now);
+          continue;
+        }
+        chosen = candidate;
+        keyCursorRef.current = (idx + 1) % nonInvalidKeys.length;
+        break;
+      }
+
+      // If all healthy keys are cooling down, wait gracefully with live countdown
+      if (!chosen) {
+        const waitMs = Math.max(1000, Math.min(shortestWaitMs, 180000));
+        const endWait = Date.now() + waitMs;
+        while (Date.now() < endWait) {
+          const left = Math.max(1, Math.ceil((endWait - Date.now()) / 1000));
+          setLiveStatusNote(`All keys cooling down · ${left}s`);
+          await waitAbortable(Math.min(1000, endWait - Date.now()), signal);
+        }
+        continue;
+      }
+
+      setLiveStatusNote(`${chunkNumLabel} · ${chosen.label}`);
+      updateKeyRuntime(chosen.id, { status: "active" });
+
+      const response = await fetch("/api/tts/chunk", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-gemini-api-key": chosen.key,
+        },
+        body: JSON.stringify({
+          text,
+          voice,
+          style,
+          customStyle,
+          language,
+          model,
+        }),
+        signal,
+      });
+
+      const payload = (await response.json()) as {
+        audioBase64?: string;
+        mimeType?: string;
+        error?: string;
+        code?: string;
+        retryAfterSec?: number;
+      };
+
+      if (response.ok && payload.audioBase64) {
+        const prev = keyRuntimeRef.current[chosen.id];
+        updateKeyRuntime(chosen.id, {
+          status: "ready",
+          cooldownUntil: undefined,
+          lastError: undefined,
+          successCount: (prev?.successCount || 0) + 1,
+        });
+        return {
+          audioBase64: payload.audioBase64,
+          mimeType: payload.mimeType || "audio/wav",
+        };
+      }
+
+      const prev = keyRuntimeRef.current[chosen.id];
+      if (response.status === 429 || payload.code === "RATE_LIMIT") {
+        const cdSec = payload.retryAfterSec || 45;
+        updateKeyRuntime(chosen.id, {
+          status: "cooldown",
+          cooldownUntil: Date.now() + cdSec * 1000,
+          lastError: `Rate limit (${cdSec}s wait)`,
+          errorCount: (prev?.errorCount || 0) + 1,
+        });
+        showToast(`${chosen.label} hit limit — rotating to next key`);
+        continue;
+      }
+
+      if (response.status === 401 || response.status === 403 || payload.code === "INVALID_KEY") {
+        updateKeyRuntime(chosen.id, {
+          status: "invalid",
+          lastError: payload.error || "Invalid key",
+          errorCount: (prev?.errorCount || 0) + 1,
+        });
+        showToast(`${chosen.label} invalid — skipping to next key`);
+        continue;
+      }
+
+      updateKeyRuntime(chosen.id, {
+        status: "ready",
+        lastError: payload.error,
+        errorCount: (prev?.errorCount || 0) + 1,
+      });
+      attemptsWithoutProgress++;
+      if (attemptsWithoutProgress >= 2) {
+        throw new Error(payload.error || `Chunk ${chunkNumLabel} failed.`);
+      }
+      await waitAbortable(1500, signal);
+    }
+  };
+
+  // Synthesize a single chunk using Mode 1: Built-In Unlimited Bangla TTS (zero API key!)
+  const synthesizeChunkBuiltin = async (
+    text: string,
+    signal: AbortSignal,
+    chunkNumLabel: string
+  ): Promise<{ pcm: Int16Array; sampleRate: number }> => {
+    const phrases = splitIntoBuiltinPhrases(text, 175);
+    const decodedSegments: Int16Array[] = [];
+
+    for (let p = 0; p < phrases.length; p++) {
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      setLiveStatusNote(`${chunkNumLabel} · phrase ${p + 1}/${phrases.length}`);
+
+      const resp = await fetch("/api/tts/builtin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: phrases[p],
+          language,
+        }),
+        signal,
+      });
+
+      const payload = (await resp.json()) as {
+        audioBase64?: string;
+        error?: string;
+      };
+
+      if (!resp.ok || !payload.audioBase64) {
+        throw new Error(payload.error || "Built-in Bangla voice service failed temporarily.");
+      }
+
+      const mp3Bytes = base64ToUint8Array(payload.audioBase64);
+      const { pcm } = await decodeAudioBytesToPcm(mp3Bytes, SAMPLE_RATE);
+      const conditioned = conditionChunkPcm(pcm, SAMPLE_RATE, {
+        trimThreshold: 110,
+        keepEdgePadSec: 0.05,
+      });
+      const warmed = applyVocalWarmthDsp(conditioned, SAMPLE_RATE, vocalWarmth);
+      decodedSegments.push(warmed);
+
+      // Gentle 75ms pacing keeps connection steady on 1-hour scripts
+      if (p < phrases.length - 1) {
+        await waitAbortable(75, signal);
+      }
+    }
+
+    const joined = concatPcmWithPause(decodedSegments, SAMPLE_RATE, 0.095);
+    return { pcm: joined, sampleRate: SAMPLE_RATE };
+  };
+
   const runSynthesis = async (mode: "fresh" | "resume") => {
     const trimmed = scriptText.trim();
     if (!trimmed) {
       showToast("Paste or open a Bangla script first");
       return;
+    }
+
+    if (engineMode === "gemini") {
+      const enabledCount = userApiKeysRef.current.filter((k) => k.enabled).length;
+      if (enabledCount === 0) {
+        setDockMode("voice");
+        setDeckTab("voice");
+        setGenError(
+          "Add at least one Gemini API key in Voice & Pacing (stored only in your browser), or switch to Built-In Unlimited mode."
+        );
+        return;
+      }
     }
 
     let workingLines = lines;
@@ -807,6 +1136,7 @@ export default function App() {
 
     setGenStatus("generating");
     setGenError(null);
+    setLiveStatusNote("");
     stopFlagRef.current = "none";
 
     const controller = new AbortController();
@@ -836,37 +1166,30 @@ export default function App() {
         mutableChunks[i].error = undefined;
         setChunks(mutableChunks.map((c) => ({ ...c })));
 
-        const response = await fetch("/api/tts/chunk", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            text: mutableChunks[i].text,
-            voice,
-            style,
-            customStyle,
-            language,
-            model,
-          }),
-          signal: controller.signal,
-        });
+        const chunkLabel = `${i + 1}/${mutableChunks.length}`;
+        let cleanPcm: Int16Array;
+        let sampleRate = SAMPLE_RATE;
 
-        const payload = (await response.json()) as {
-          audioBase64?: string;
-          mimeType?: string;
-          error?: string;
-        };
-
-        if (!response.ok || !payload.audioBase64) {
-          const msg = payload.error || `Chunk ${i + 1} failed to synthesize.`;
-          mutableChunks[i].status = "error";
-          mutableChunks[i].error = msg;
-          setChunks(mutableChunks.map((c) => ({ ...c })));
-          throw new Error(msg);
+        if (engineMode === "builtin") {
+          const built = await synthesizeChunkBuiltin(
+            mutableChunks[i].text,
+            controller.signal,
+            chunkLabel
+          );
+          cleanPcm = built.pcm;
+          sampleRate = built.sampleRate;
+        } else {
+          const apiResult = await synthesizeChunkWithKeyRotation(
+            mutableChunks[i].text,
+            controller.signal,
+            chunkLabel
+          );
+          const rawBytes = base64ToUint8Array(apiResult.audioBase64);
+          const extracted = extractPcmFromAudioBytes(rawBytes, SAMPLE_RATE);
+          cleanPcm = conditionChunkPcm(extracted.pcm, extracted.sampleRate);
+          sampleRate = extracted.sampleRate;
         }
 
-        const rawBytes = base64ToUint8Array(payload.audioBase64);
-        const { pcm: rawPcm, sampleRate } = extractPcmFromAudioBytes(rawBytes, SAMPLE_RATE);
-        const cleanPcm = conditionChunkPcm(rawPcm, sampleRate);
         const chunkDurSec = cleanPcm.length / sampleRate;
         const chunkPeaks = computePeaksFromPcm(cleanPcm, sampleRate, PEAK_BUCKETS_PER_SEC);
         const pcmCopy = cleanPcm.buffer.slice(0) as ArrayBuffer;
@@ -906,6 +1229,16 @@ export default function App() {
           audioBytes: rebuilt.totalBytes,
           status: i === mutableChunks.length - 1 ? "completed" : "generating",
         });
+
+        // Apply pacing delay between Gemini API chunks to keep free keys well below RPM limits
+        if (
+          engineMode === "gemini" &&
+          pacingDelaySec > 0 &&
+          i < mutableChunks.length - 1 &&
+          readStopFlag() === "none"
+        ) {
+          await waitAbortable(Math.round(pacingDelaySec * 1000), controller.signal);
+        }
       }
 
       const finalFlag = readStopFlag();
@@ -940,6 +1273,7 @@ export default function App() {
     } finally {
       abortControllerRef.current = null;
       setCurrentChunkIdx(-1);
+      setLiveStatusNote("");
     }
   };
 
@@ -1286,9 +1620,14 @@ export default function App() {
   const storageSummary = useMemo(() => computeStorageSummary(sessions), [sessions]);
   const canGenerate = scriptText.trim().length > 0 && genStatus !== "generating";
   const selectedVoiceObj = VOICE_OPTIONS.find((v) => v.id === voice) || VOICE_OPTIONS[0];
+  const enabledKeyCount = useMemo(
+    () => userApiKeys.filter((k) => k.enabled).length,
+    [userApiKeys]
+  );
+  const modeShortLabel = engineMode === "builtin" ? "UNLIMITED" : `API · ${enabledKeyCount} KEY${enabledKeyCount === 1 ? "" : "S"}`;
   const sessionBannerLabel = scriptText.trim()
-    ? `${voice} · ${style} · ${deriveSessionTitle(scriptText)}`
-    : `${voice} · ${language} · READY`;
+    ? `${modeShortLabel} · ${deriveSessionTitle(scriptText)}`
+    : `${modeShortLabel} · ${language} · READY`;
 
   return (
     <div className="min-h-screen w-full studio-desk flex flex-col text-[#2c2924] dark:text-[#ede9e0] transition-colors">
@@ -1371,12 +1710,39 @@ export default function App() {
               {darkMode ? "LIGHT" : "DARK"}
             </button>
 
-            <div className="hidden lg:block text-right pl-2 leading-tight">
+            <div className="hw-dock rounded-xl p-1 inline-flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => handleEngineModeChange("builtin")}
+                className={`h-7 px-3 rounded-lg text-[10.5px] font-semibold tracking-[0.07em] transition-colors cursor-pointer whitespace-nowrap ${
+                  engineMode === "builtin"
+                    ? "hw-on-switch"
+                    : "text-[#6d665a] dark:text-[#9c9486] hover:text-[#2b2722] dark:hover:text-white"
+                }`}
+                title="Mode 1: Unlimited Bangla voice — no API key required"
+              >
+                1 · UNLIMITED
+              </button>
+              <button
+                type="button"
+                onClick={() => handleEngineModeChange("gemini")}
+                className={`h-7 px-3 rounded-lg text-[10.5px] font-semibold tracking-[0.07em] transition-colors cursor-pointer whitespace-nowrap ${
+                  engineMode === "gemini"
+                    ? "hw-on-switch"
+                    : "text-[#6d665a] dark:text-[#9c9486] hover:text-[#2b2722] dark:hover:text-white"
+                }`}
+                title="Mode 2: Gemini Studio API with multi-key rotation stored only in your browser"
+              >
+                2 · MULTI-KEY API
+              </button>
+            </div>
+
+            <div className="hidden xl:block text-right pl-2 leading-tight">
               <div className="font-mono-tabular text-[10px] tracking-[0.14em] text-[#595246] dark:text-[#b2aa9c]">
                 BANGLA VOICE · K-01
               </div>
               <div className="font-mono-tabular text-[9.5px] tracking-[0.12em] text-[#857d70] dark:text-[#867e70]">
-                {selectedVoiceObj.label.toUpperCase()} · {language}
+                {engineMode === "builtin" ? "LOCAL UNLIMITED" : `${enabledKeyCount} KEY${enabledKeyCount === 1 ? "" : "S"} ACTIVE`} · {language}
               </div>
             </div>
           </div>
@@ -1445,7 +1811,9 @@ export default function App() {
           bookmarks={bookmarks}
           activeLineIndex={activeLineIndex}
           isGenerating={genStatus === "generating"}
-          genStatusLabel={`${Math.min(chunks.length, Math.max(1, currentChunkIdx + 1))}/${chunks.length} · ${progressPct}%`}
+          genStatusLabel={
+            liveStatusNote || `${Math.min(chunks.length, Math.max(1, currentChunkIdx + 1))}/${chunks.length} · ${progressPct}%`
+          }
           sessionLabel={sessionBannerLabel}
           darkMode={darkMode}
           canGenerate={canGenerate}
@@ -1496,8 +1864,11 @@ export default function App() {
                   },
                   {
                     id: "voice" as DeckTab,
-                    heading: "VOICE & PACING",
-                    tags: [selectedVoiceObj.label, style === "custom" ? "Custom" : style],
+                    heading: "VOICE & ENGINE",
+                    tags: [
+                      engineMode === "builtin" ? "Built-In Unlimited" : "Gemini Multi-Key",
+                      engineMode === "builtin" ? "No API Key" : `${enabledKeyCount} Keys`,
+                    ],
                   },
                   {
                     id: "markers" as DeckTab,
@@ -1666,7 +2037,62 @@ export default function App() {
 
             {deckTab === "voice" && (
               <div className="p-6 space-y-6">
-                {/* Analog Hardware Rotary Knobs Row (modeled straight from screenshot!) */}
+                {/* 2-Mode Engine Selector Banner */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => handleEngineModeChange("builtin")}
+                    className={`text-left rounded-xl px-4 py-3.5 transition-all cursor-pointer border ${
+                      engineMode === "builtin"
+                        ? "bg-[#faecc7]/70 dark:bg-[#3f2e10] border-[#e5a234] shadow-sm"
+                        : "hw-well opacity-80 hover:opacity-100"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold tracking-[0.06em] text-[#2c2924] dark:text-[#f2ede2]">
+                        MODE 1 · BUILT-IN UNLIMITED (DEFAULT)
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[9.5px] font-semibold tracking-[0.08em] ${
+                          engineMode === "builtin" ? "hw-on-switch" : "hw-off-switch"
+                        }`}
+                      >
+                        {engineMode === "builtin" ? "ACTIVE" : "SELECT"}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#60594e] dark:text-[#b8b0a1] mt-1">
+                      Unlimited 30m–1h+ Bangla scripts with zero API key needed. Includes warm studio tone shaping and natural breath pauses so it sounds smooth and human-like.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleEngineModeChange("gemini")}
+                    className={`text-left rounded-xl px-4 py-3.5 transition-all cursor-pointer border ${
+                      engineMode === "gemini"
+                        ? "bg-[#faecc7]/70 dark:bg-[#3f2e10] border-[#e5a234] shadow-sm"
+                        : "hw-well opacity-80 hover:opacity-100"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold tracking-[0.06em] text-[#2c2924] dark:text-[#f2ede2]">
+                        MODE 2 · GEMINI MULTI-KEY API
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[9.5px] font-semibold tracking-[0.08em] ${
+                          engineMode === "gemini" ? "hw-on-switch" : "hw-off-switch"
+                        }`}
+                      >
+                        {engineMode === "gemini" ? "ACTIVE" : "SELECT"}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#60594e] dark:text-[#b8b0a1] mt-1">
+                      Highest expressive human narration quality. Add multiple Gemini API keys stored only in your browser to rotate automatically and bypass rate limits.
+                    </p>
+                  </button>
+                </div>
+
+                {/* Analog Hardware Rotary Knobs Row */}
                 <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6 items-center pb-6 border-b border-[#ded9cd] dark:border-[#36322c]">
                   {/* SPEED */}
                   <div className="flex items-center gap-3">
@@ -1718,7 +2144,7 @@ export default function App() {
                     />
                   </div>
 
-                  {/* SENTENCE BREATH GAP */}
+                  {/* VOCAL WARMTH (Mode 1) or LINE PAUSE (both) */}
                   <div className="flex items-center gap-3">
                     <button
                       type="button"
@@ -1749,141 +2175,227 @@ export default function App() {
                     />
                   </div>
 
-                  {/* PARAGRAPH GAP */}
-                  <div className="flex items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = !naturalGapsEnabled;
-                        setNaturalGapsEnabled(next);
-                        applyPauseKnobs(sentenceGapSec, paragraphGapSec, next);
-                      }}
-                      className={`w-9 h-7 rounded-md text-[10px] font-semibold tracking-[0.06em] shrink-0 cursor-pointer ${
-                        naturalGapsEnabled ? "hw-on-switch" : "hw-off-switch"
-                      }`}
-                      title="Toggle longer pauses between paragraphs"
-                    >
-                      {naturalGapsEnabled ? "ON" : "OFF"}
-                    </button>
-                    <RotaryKnob
-                      label="PARA PAUSE"
-                      valueText={`${paragraphGapSec.toFixed(2)}s`}
-                      min={0.15}
-                      max={1.2}
-                      step={0.05}
-                      value={paragraphGapSec}
-                      enabled={naturalGapsEnabled}
-                      onChange={(next) => {
-                        setParagraphGapSec(next);
-                        applyPauseKnobs(sentenceGapSec, next, naturalGapsEnabled);
-                      }}
-                    />
-                  </div>
+                  {/* WARMTH DSP (Mode 1) or PARA PAUSE */}
+                  {engineMode === "builtin" ? (
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setVocalWarmth((v) => (v > 0 ? 0 : 0.55))}
+                        className={`w-9 h-7 rounded-md text-[10px] font-semibold tracking-[0.06em] shrink-0 cursor-pointer ${
+                          vocalWarmth > 0 ? "hw-on-switch" : "hw-off-switch"
+                        }`}
+                        title="Toggle warm vocal smoothing on Built-In Bangla voice"
+                      >
+                        {vocalWarmth > 0 ? "ON" : "OFF"}
+                      </button>
+                      <RotaryKnob
+                        label="WARMTH"
+                        valueText={`${Math.round(vocalWarmth * 100)}%`}
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={vocalWarmth}
+                        enabled={vocalWarmth > 0}
+                        onChange={setVocalWarmth}
+                      />
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = !naturalGapsEnabled;
+                          setNaturalGapsEnabled(next);
+                          applyPauseKnobs(sentenceGapSec, paragraphGapSec, next);
+                        }}
+                        className={`w-9 h-7 rounded-md text-[10px] font-semibold tracking-[0.06em] shrink-0 cursor-pointer ${
+                          naturalGapsEnabled ? "hw-on-switch" : "hw-off-switch"
+                        }`}
+                        title="Toggle longer pauses between paragraphs"
+                      >
+                        {naturalGapsEnabled ? "ON" : "OFF"}
+                      </button>
+                      <RotaryKnob
+                        label="PARA PAUSE"
+                        valueText={`${paragraphGapSec.toFixed(2)}s`}
+                        min={0.15}
+                        max={1.2}
+                        step={0.05}
+                        value={paragraphGapSec}
+                        enabled={naturalGapsEnabled}
+                        onChange={(next) => {
+                          setParagraphGapSec(next);
+                          applyPauseKnobs(sentenceGapSec, next, naturalGapsEnabled);
+                        }}
+                      />
+                    </div>
+                  )}
                 </div>
 
-                {/* Voice Persona, Locale, Narration Style & Preview */}
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 items-end">
-                  <div>
-                    <label className="block text-[10.5px] font-semibold tracking-[0.1em] text-[#6d665a] dark:text-[#a69e90] mb-1.5">
-                      BANGLA ACCENT
-                    </label>
-                    <select
-                      value={language}
-                      onChange={(e) => {
-                        const next = e.target.value as BanglaLocale;
-                        setLanguage(next);
-                        void persistSessionSnapshot({ language: next });
-                      }}
-                      disabled={genStatus === "generating"}
-                      className="hw-well w-full h-10 rounded-lg px-3 text-xs font-medium text-[#2c2924] dark:text-[#ede9e0] focus:outline-none focus:border-[#f08214] cursor-pointer"
-                    >
-                      <option value="bn-BD">Bangla (Bangladesh)</option>
-                      <option value="bn-IN">Bangla (India)</option>
-                    </select>
-                  </div>
+                {/* Mode-Specific Controls */}
+                {engineMode === "builtin" ? (
+                  <div className="flex flex-wrap items-end justify-between gap-4">
+                    <div className="flex flex-wrap items-end gap-4">
+                      <div>
+                        <label className="block text-[10.5px] font-semibold tracking-[0.1em] text-[#6d665a] dark:text-[#a69e90] mb-1.5">
+                          BANGLA ACCENT
+                        </label>
+                        <select
+                          value={language}
+                          onChange={(e) => {
+                            const next = e.target.value as BanglaLocale;
+                            setLanguage(next);
+                            void persistSessionSnapshot({ language: next });
+                          }}
+                          disabled={genStatus === "generating"}
+                          className="hw-well h-10 rounded-lg px-3 text-xs font-medium text-[#2c2924] dark:text-[#ede9e0] focus:outline-none focus:border-[#f08214] cursor-pointer"
+                        >
+                          <option value="bn-BD">Bangla (Bangladesh)</option>
+                          <option value="bn-IN">Bangla (India)</option>
+                        </select>
+                      </div>
 
-                  <div>
-                    <label className="block text-[10.5px] font-semibold tracking-[0.1em] text-[#6d665a] dark:text-[#a69e90] mb-1.5">
-                      NARRATOR VOICE
-                    </label>
-                    <select
-                      value={voice}
-                      onChange={(e) => {
-                        const next = e.target.value;
-                        setVoice(next);
-                        void persistSessionSnapshot({ voice: next });
-                      }}
-                      disabled={genStatus === "generating"}
-                      className="hw-well w-full h-10 rounded-lg px-3 text-xs font-medium text-[#2c2924] dark:text-[#ede9e0] focus:outline-none focus:border-[#f08214] cursor-pointer"
-                    >
-                      {VOICE_OPTIONS.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.label} — {v.gender} ({v.tone})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-[10.5px] font-semibold tracking-[0.1em] text-[#6d665a] dark:text-[#a69e90] mb-1.5">
-                      DELIVERY STYLE
-                    </label>
-                    <select
-                      value={style}
-                      onChange={(e) => {
-                        const next = e.target.value as NarrationStyleId;
-                        setStyle(next);
-                        void persistSessionSnapshot({ style: next });
-                      }}
-                      disabled={genStatus === "generating"}
-                      className="hw-well w-full h-10 rounded-lg px-3 text-xs font-medium text-[#2c2924] dark:text-[#ede9e0] focus:outline-none focus:border-[#f08214] cursor-pointer"
-                    >
-                      {NARRATION_STYLES.map((st) => (
-                        <option key={st.id} value={st.id}>
-                          {st.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <div className="flex-1 min-w-0">
-                      <label className="block text-[10.5px] font-semibold tracking-[0.1em] text-[#6d665a] dark:text-[#a69e90] mb-1.5">
-                        ENGINE
-                      </label>
-                      <select
-                        value={model}
-                        onChange={(e) => {
-                          const next = e.target.value as TtsModelId;
-                          setModel(next);
-                          void persistSessionSnapshot({ model: next });
-                        }}
-                        disabled={genStatus === "generating"}
-                        className="hw-well w-full h-10 rounded-lg px-3 text-xs font-medium text-[#2c2924] dark:text-[#ede9e0] focus:outline-none focus:border-[#f08214] cursor-pointer"
+                      <button
+                        type="button"
+                        onClick={() => void handlePreviewVoice()}
+                        className={`h-10 px-4 rounded-lg inline-flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.06em] whitespace-nowrap shrink-0 cursor-pointer ${
+                          isPreviewingVoice ? "hw-on-switch" : "hw-btn-amber"
+                        }`}
                       >
-                        <option value="gemini-3.8-flash-lite-tts">Natural Fast (30–60m)</option>
-                        <option value="gemini-3.8-flash-tts">Studio Expressive</option>
-                      </select>
+                        {isPreviewingVoice ? (
+                          <Square className="w-3 h-3 fill-current" />
+                        ) : (
+                          <Volume2 className="w-3.5 h-3.5" />
+                        )}
+                        {isPreviewingVoice ? "STOP PREVIEW" : "TEST BUILT-IN VOICE"}
+                      </button>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => void handlePreviewVoice()}
-                      className={`h-10 px-3.5 mt-5 rounded-lg inline-flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.06em] whitespace-nowrap shrink-0 cursor-pointer ${
-                        isPreviewingVoice ? "hw-on-switch" : "hw-btn-amber"
-                      }`}
-                    >
-                      {isPreviewingVoice ? (
-                        <Square className="w-3 h-3 fill-current" />
-                      ) : (
-                        <Volume2 className="w-3.5 h-3.5" />
-                      )}
-                      {isPreviewingVoice ? "STOP" : "TEST"}
-                    </button>
+                    <p className="text-xs text-[#6e675b] dark:text-[#a69e90] max-w-md">
+                      Built-In mode runs with no API key and no quota limits. It automatically splits long 25–60 minute scripts at Bangla sentence pauses, warms the vocal tone, and stitches them into one smooth track.
+                    </p>
                   </div>
-                </div>
+                ) : (
+                  <div className="space-y-5">
+                    <ApiKeyVault
+                      apiKeys={userApiKeys}
+                      runtimeMap={keyRuntimeMap}
+                      pacingDelaySec={pacingDelaySec}
+                      onPacingDelayChange={(sec) => {
+                        setPacingDelaySec(sec);
+                        saveApiPacingSec(sec);
+                      }}
+                      onAddKeys={handleAddApiKeys}
+                      onToggleKey={handleToggleApiKey}
+                      onDeleteKey={handleDeleteApiKey}
+                      onClearAllKeys={handleClearAllApiKeys}
+                    />
 
-                {style === "custom" && (
+                    {/* Gemini Voice Persona, Locale, Narration Style & Preview */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 items-end">
+                      <div>
+                        <label className="block text-[10.5px] font-semibold tracking-[0.1em] text-[#6d665a] dark:text-[#a69e90] mb-1.5">
+                          BANGLA ACCENT
+                        </label>
+                        <select
+                          value={language}
+                          onChange={(e) => {
+                            const next = e.target.value as BanglaLocale;
+                            setLanguage(next);
+                            void persistSessionSnapshot({ language: next });
+                          }}
+                          disabled={genStatus === "generating"}
+                          className="hw-well w-full h-10 rounded-lg px-3 text-xs font-medium text-[#2c2924] dark:text-[#ede9e0] focus:outline-none focus:border-[#f08214] cursor-pointer"
+                        >
+                          <option value="bn-BD">Bangla (Bangladesh)</option>
+                          <option value="bn-IN">Bangla (India)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[10.5px] font-semibold tracking-[0.1em] text-[#6d665a] dark:text-[#a69e90] mb-1.5">
+                          NARRATOR VOICE
+                        </label>
+                        <select
+                          value={voice}
+                          onChange={(e) => {
+                            const next = e.target.value;
+                            setVoice(next);
+                            void persistSessionSnapshot({ voice: next });
+                          }}
+                          disabled={genStatus === "generating"}
+                          className="hw-well w-full h-10 rounded-lg px-3 text-xs font-medium text-[#2c2924] dark:text-[#ede9e0] focus:outline-none focus:border-[#f08214] cursor-pointer"
+                        >
+                          {VOICE_OPTIONS.map((v) => (
+                            <option key={v.id} value={v.id}>
+                              {v.label} — {v.gender} ({v.tone})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[10.5px] font-semibold tracking-[0.1em] text-[#6d665a] dark:text-[#a69e90] mb-1.5">
+                          DELIVERY STYLE
+                        </label>
+                        <select
+                          value={style}
+                          onChange={(e) => {
+                            const next = e.target.value as NarrationStyleId;
+                            setStyle(next);
+                            void persistSessionSnapshot({ style: next });
+                          }}
+                          disabled={genStatus === "generating"}
+                          className="hw-well w-full h-10 rounded-lg px-3 text-xs font-medium text-[#2c2924] dark:text-[#ede9e0] focus:outline-none focus:border-[#f08214] cursor-pointer"
+                        >
+                          {NARRATION_STYLES.map((st) => (
+                            <option key={st.id} value={st.id}>
+                              {st.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <div className="flex-1 min-w-0">
+                          <label className="block text-[10.5px] font-semibold tracking-[0.1em] text-[#6d665a] dark:text-[#a69e90] mb-1.5">
+                            ENGINE
+                          </label>
+                          <select
+                            value={model}
+                            onChange={(e) => {
+                              const next = e.target.value as TtsModelId;
+                              setModel(next);
+                              void persistSessionSnapshot({ model: next });
+                            }}
+                            disabled={genStatus === "generating"}
+                            className="hw-well w-full h-10 rounded-lg px-3 text-xs font-medium text-[#2c2924] dark:text-[#ede9e0] focus:outline-none focus:border-[#f08214] cursor-pointer"
+                          >
+                            <option value="gemini-3.8-flash-lite-tts">Natural Fast (30–60m)</option>
+                            <option value="gemini-3.8-flash-tts">Studio Expressive</option>
+                          </select>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => void handlePreviewVoice()}
+                          className={`h-10 px-3.5 mt-5 rounded-lg inline-flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.06em] whitespace-nowrap shrink-0 cursor-pointer ${
+                            isPreviewingVoice ? "hw-on-switch" : "hw-btn-amber"
+                          }`}
+                        >
+                          {isPreviewingVoice ? (
+                            <Square className="w-3 h-3 fill-current" />
+                          ) : (
+                            <Volume2 className="w-3.5 h-3.5" />
+                          )}
+                          {isPreviewingVoice ? "STOP" : "TEST"}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {engineMode === "gemini" && style === "custom" && (
                   <div>
                     <label
                       htmlFor="custom-direction"

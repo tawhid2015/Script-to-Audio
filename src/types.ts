@@ -1,3 +1,5 @@
+export type EngineMode = "builtin" | "gemini";
+
 export type TtsModelId = "gemini-3.8-flash-lite-tts" | "gemini-3.8-flash-tts";
 
 export type BanglaLocale = "bn-BD" | "bn-IN";
@@ -18,6 +20,22 @@ export interface VoiceOption {
   recommendedFor: string;
 }
 
+export interface UserApiKeyEntry {
+  id: string;
+  label: string;
+  key: string; // Stored strictly in browser localStorage only
+  enabled: boolean;
+  addedAt: number;
+}
+
+export interface ApiKeyRuntimeState {
+  status: "ready" | "active" | "cooldown" | "invalid";
+  cooldownUntil?: number;
+  lastError?: string;
+  successCount: number;
+  errorCount: number;
+}
+
 export interface ScriptLine {
   id: string;
   lineIndex: number;
@@ -36,7 +54,7 @@ export interface TtsChunkPlan {
   chunkIndex: number;
   text: string;
   paragraphBreakAfter: boolean;
-  lineIndices: number[]; // indices into ScriptLine[]
+  lineIndices: number[];
   status: "pending" | "generating" | "ready" | "error";
   error?: string;
   startTime: number;
@@ -53,16 +71,12 @@ export interface Bookmark {
   createdAt: number;
 }
 
-export interface WaveformPeakBucket {
-  min: number; // -1 to 1
-  max: number; // -1 to 1
-}
-
 export interface SessionRecord {
   id: string;
   title: string;
   createdAt: number;
   updatedAt: number;
+  engineMode?: EngineMode;
   voice: string;
   style: NarrationStyleId;
   customStyle: string;
@@ -94,11 +108,11 @@ export interface AudioChunkRecord {
   key: string; // `${sessionId}::${chunkIndex}`
   sessionId: string;
   chunkIndex: number;
-  pcmBuffer: ArrayBuffer; // Int16 mono 24kHz PCM (post-trim, post-fade)
+  pcmBuffer: ArrayBuffer;
   sampleRate: number;
   durationSec: number;
   byteSize: number;
-  peaks: number[]; // interleaved [min, max, min, max, ...] quantized Int8 or Float
+  peaks: number[];
   bucketsPerSecond: number;
 }
 

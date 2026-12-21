@@ -11,6 +11,130 @@ export function base64ToUint8Array(base64: string): Uint8Array {
 }
 
 /**
+ * Decodes compressed audio bytes (e.g. MP3 from Built-In Bangla TTS) into normalized
+ * mono Int16 PCM resampled to targetSampleRate (24kHz) so waveforms, VU meter, line sync,
+ * and seamless WAV exports work identically across both modes.
+ */
+export async function decodeAudioBytesToPcm(
+  bytes: Uint8Array,
+  targetSampleRate = SAMPLE_RATE
+): Promise<{ pcm: Int16Array; sampleRate: number }> {
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const ctx = new AudioCtx();
+  try {
+    const copyBuf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    const decoded = await ctx.decodeAudioData(copyBuf);
+
+    // Resample cleanly to mono targetSampleRate via OfflineAudioContext
+    const frameCount = Math.max(1, Math.ceil(decoded.duration * targetSampleRate));
+    const offline = new OfflineAudioContext(1, frameCount, targetSampleRate);
+    const src = offline.createBufferSource();
+    src.buffer = decoded;
+    src.connect(offline.destination);
+    src.start(0);
+    const rendered = await offline.startRendering();
+    const floatData = rendered.getChannelData(0);
+
+    const pcm = new Int16Array(floatData.length);
+    for (let i = 0; i < floatData.length; i++) {
+      const clamped = Math.max(-1, Math.min(1, floatData[i]));
+      pcm[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+    }
+    return { pcm, sampleRate: targetSampleRate };
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+}
+
+/**
+ * Applies gentle analog vocal warming & broadcast normalization so Built-In Bangla TTS
+ * sounds softer, fuller, and less metallic/robotic.
+ */
+export function applyVocalWarmthDsp(
+  pcm: Int16Array,
+  sampleRate: number,
+  warmthStrength = 0.55
+): Int16Array {
+  if (pcm.length === 0) return pcm;
+  const out = new Int16Array(pcm.length);
+
+  // Subtle 1-pole high-frequency smoothing (reduces metallic sibilance harshness)
+  const alpha = Math.max(0.18, Math.min(0.65, 0.55 - warmthStrength * 0.25));
+  let lp = 0;
+  // Subtle DC blocker
+  let prevIn = 0;
+  let prevOut = 0;
+  // Gentle low-mid body warmth resonance around chest register
+  let body = 0;
+  const bodyCoeff = Math.min(0.12, (2 * Math.PI * 240) / sampleRate);
+
+  const floatTmp = new Float32Array(pcm.length);
+  let peak = 0;
+
+  for (let i = 0; i < pcm.length; i++) {
+    const x = pcm[i] / 32768;
+    // DC block
+    const dcFree = x - prevIn + 0.995 * prevOut;
+    prevIn = x;
+    prevOut = dcFree;
+
+    // Warm low-pass blend
+    lp += alpha * (dcFree - lp);
+    const softened = dcFree * (1 - warmthStrength * 0.52) + lp * (warmthStrength * 0.52);
+
+    // Subtle chest warmth boost
+    body += bodyCoeff * (softened - body);
+    const shaped = softened + body * (warmthStrength * 0.22);
+
+    // Gentle soft-knee saturation for natural analog fullness
+    const sat = Math.tanh(shaped * 1.12) / Math.tanh(1.12);
+    floatTmp[i] = sat;
+    const absV = Math.abs(sat);
+    if (absV > peak) peak = absV;
+  }
+
+  // Smooth broadcast peak normalization (~ -1.8 dBFS) so chunks stay consistent
+  const targetPeak = 0.81;
+  const gain = peak > 0.02 ? Math.min(2.4, targetPeak / peak) : 1;
+
+  for (let i = 0; i < floatTmp.length; i++) {
+    const v = Math.max(-1, Math.min(1, floatTmp[i] * gain));
+    out[i] = v < 0 ? Math.round(v * 32768) : Math.round(v * 32767);
+  }
+  return out;
+}
+
+/**
+ * Concatenates multiple conditioned Int16 PCM phrase arrays with soft silence pauses.
+ */
+export function concatPcmWithPause(
+  segments: Int16Array[],
+  sampleRate: number,
+  pauseSec = 0.09
+): Int16Array {
+  if (segments.length === 0) return new Int16Array(0);
+  if (segments.length === 1) return segments[0];
+
+  const gapSamples = Math.max(0, Math.floor(sampleRate * pauseSec));
+  let totalLen = 0;
+  for (let i = 0; i < segments.length; i++) {
+    totalLen += segments[i].length;
+    if (i < segments.length - 1) totalLen += gapSamples;
+  }
+
+  const out = new Int16Array(totalLen);
+  let cursor = 0;
+  for (let i = 0; i < segments.length; i++) {
+    out.set(segments[i], cursor);
+    cursor += segments[i].length;
+    if (i < segments.length - 1) cursor += gapSamples;
+  }
+  return out;
+}
+
+/**
  * Parses a RIFF/WAVE buffer (or treats input as raw L16 PCM if no RIFF header)
  * and extracts normalized mono Int16 PCM samples + sampleRate.
  */
@@ -20,11 +144,10 @@ export function extractPcmFromAudioBytes(
 ): { pcm: Int16Array; sampleRate: number } {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
-  // Detect RIFF/WAVE signature
   if (
     bytes.byteLength >= 44 &&
-    view.getUint32(0, false) === 0x52494646 && // "RIFF"
-    view.getUint32(8, false) === 0x57415645 // "WAVE"
+    view.getUint32(0, false) === 0x52494646 &&
+    view.getUint32(8, false) === 0x57415645
   ) {
     let offset = 12;
     let sampleRate = fallbackSampleRate;
@@ -39,12 +162,10 @@ export function extractPcmFromAudioBytes(
       const bodyOffset = offset + 8;
 
       if (chunkId === 0x666d7420) {
-        // "fmt "
         channels = view.getUint16(bodyOffset + 2, true) || 1;
         sampleRate = view.getUint32(bodyOffset + 4, true) || fallbackSampleRate;
         bitsPerSample = view.getUint16(bodyOffset + 14, true) || 16;
       } else if (chunkId === 0x64617461) {
-        // "data"
         dataOffset = bodyOffset;
         dataSize = Math.min(chunkSize, bytes.byteLength - bodyOffset);
         break;
@@ -63,7 +184,6 @@ export function extractPcmFromAudioBytes(
           pcm[i] = view.getInt16(dataOffset + i * 2, true);
         }
       } else {
-        // Downmix multi-channel to mono
         for (let i = 0; i < frameCount; i++) {
           let sum = 0;
           for (let c = 0; c < channels; c++) {
@@ -76,7 +196,6 @@ export function extractPcmFromAudioBytes(
     }
   }
 
-  // Fallback: treat as raw headerless 16-bit little-endian mono PCM
   const sampleCount = Math.floor(bytes.byteLength / 2);
   const pcm = new Int16Array(sampleCount);
   for (let i = 0; i < sampleCount; i++) {
@@ -87,7 +206,7 @@ export function extractPcmFromAudioBytes(
 
 /**
  * Lightly trims excessive leading/trailing dead silence from a synthesized chunk
- * and applies a subtle 10ms raised-cosine fade in/out so concatenated chunks
+ * and applies a subtle 12ms raised-cosine fade in/out so concatenated chunks
  * transition seamlessly without clicks or pops.
  */
 export function conditionChunkPcm(
@@ -97,7 +216,7 @@ export function conditionChunkPcm(
 ): Int16Array {
   if (rawPcm.length === 0) return rawPcm;
 
-  const trimThreshold = options?.trimThreshold ?? 140; // ~-47dBFS
+  const trimThreshold = options?.trimThreshold ?? 140;
   const padSamples = Math.floor(sampleRate * (options?.keepEdgePadSec ?? 0.055));
 
   let firstLoud = 0;
@@ -116,8 +235,7 @@ export function conditionChunkPcm(
 
   const out = rawPcm.slice(start, end);
 
-  // Soft 10ms fade-in & fade-out to eliminate any boundary DC clicks
-  const fadeLen = Math.min(Math.floor(sampleRate * 0.01), Math.floor(out.length / 4));
+  const fadeLen = Math.min(Math.floor(sampleRate * 0.012), Math.floor(out.length / 4));
   for (let i = 0; i < fadeLen; i++) {
     const gain = 0.5 * (1 - Math.cos((Math.PI * i) / fadeLen));
     out[i] = Math.round(out[i] * gain);
@@ -127,10 +245,6 @@ export function conditionChunkPcm(
   return out;
 }
 
-/**
- * Generates compact interleaved [min, max, min, max, ...] waveform peak buckets
- * in range [-1, 1] at `bucketsPerSecond` resolution.
- */
 export function computePeaksFromPcm(
   pcm: Int16Array,
   sampleRate: number,
@@ -165,9 +279,6 @@ export function computePeaksFromPcm(
   return peaks;
 }
 
-/**
- * Writes a standard 44-byte RIFF/WAVE header for mono 16-bit PCM.
- */
 export function createWavHeader(dataByteLength: number, sampleRate = SAMPLE_RATE): Uint8Array {
   const header = new ArrayBuffer(44);
   const view = new DataView(header);
@@ -176,31 +287,23 @@ export function createWavHeader(dataByteLength: number, sampleRate = SAMPLE_RATE
   const blockAlign = (numChannels * bitsPerSample) / 8;
   const byteRate = sampleRate * blockAlign;
 
-  // "RIFF"
   view.setUint32(0, 0x52494646, false);
   view.setUint32(4, 36 + dataByteLength, true);
-  // "WAVE"
   view.setUint32(8, 0x57415645, false);
-  // "fmt "
   view.setUint32(12, 0x666d7420, false);
   view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true); // PCM
+  view.setUint16(20, 1, true);
   view.setUint16(22, numChannels, true);
   view.setUint32(24, sampleRate, true);
   view.setUint32(28, byteRate, true);
   view.setUint16(32, blockAlign, true);
   view.setUint16(34, bitsPerSample, true);
-  // "data"
   view.setUint32(36, 0x64617461, false);
   view.setUint32(40, dataByteLength, true);
 
   return new Uint8Array(header);
 }
 
-/**
- * Builds a single contiguous WAV Blob from ordered PCM chunks + silent breath gaps.
- * Uses Blob parts directly so even a 1-hour (~172MB) track avoids unnecessary double memory copying!
- */
 export function buildMasterWavBlob(
   chunks: Array<{ pcmBuffer: ArrayBuffer; gapAfterSec?: number }>,
   sampleRate = SAMPLE_RATE
@@ -235,10 +338,6 @@ export function buildMasterWavBlob(
   };
 }
 
-/**
- * Extracts a time-range selection [startSec, endSec] from a master WAV Blob
- * and wraps it in a standalone downloadable WAV Blob.
- */
 export async function sliceWavBlob(
   masterBlob: Blob,
   startSec: number,
@@ -252,21 +351,11 @@ export async function sliceWavBlob(
   const rawStartByte = Math.floor(Math.max(0, startSec) * bytesPerSecond);
   const rawEndByte = Math.floor(Math.max(startSec, endSec) * bytesPerSecond);
 
-  // Align to 2-byte sample boundaries
   const startByte = headerSize + Math.min(dataSize, rawStartByte - (rawStartByte % 2));
   const endByte = headerSize + Math.min(dataSize, rawEndByte - (rawEndByte % 2));
 
   const pcmSlice = masterBlob.slice(startByte, Math.max(startByte, endByte));
-  const sliceDataLen = pcmSlice.size;
-  const newHeader = createWavHeader(sliceDataLen, sampleRate);
+  const newHeader = createWavHeader(pcmSlice.size, sampleRate);
 
   return new Blob([newHeader.buffer.slice(0) as ArrayBuffer, pcmSlice], { type: "audio/wav" });
-}
-
-/**
- * Creates a downloadable WAV Blob from a single chunk's PCM buffer.
- */
-export function singlePcmToWavBlob(pcmBuffer: ArrayBuffer, sampleRate = SAMPLE_RATE): Blob {
-  const header = createWavHeader(pcmBuffer.byteLength, sampleRate);
-  return new Blob([header.buffer.slice(0) as ArrayBuffer, pcmBuffer], { type: "audio/wav" });
 }

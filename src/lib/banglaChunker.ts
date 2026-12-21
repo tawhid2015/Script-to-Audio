@@ -396,3 +396,69 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
+
+/**
+ * Splits a Bangla chunk into natural spoken phrases <= maxLen chars so the built-in
+ * unlimited TTS engine never clips mid-word and maintains authentic sentence pauses.
+ */
+export function splitIntoBuiltinPhrases(chunkText: string, maxLen = 175): string[] {
+  const cleaned = chunkText.replace(/\s+/g, " ").trim();
+  if (!cleaned) return [];
+  if (cleaned.length <= maxLen) return [cleaned];
+
+  const phrases: string[] = [];
+  // First split by primary Bangla sentence endings (keeping punctuation)
+  const rawSentences = cleaned.match(/[^।?!]+(?:[।?!]+["'”’)\]]*|$)/g) || [cleaned];
+
+  const pushWrapped = (segment: string) => {
+    let cursor = 0;
+    const text = segment.trim();
+    while (cursor < text.length) {
+      if (text.length - cursor <= maxLen) {
+        const tail = text.slice(cursor).trim();
+        if (tail) phrases.push(tail);
+        break;
+      }
+      const win = text.slice(cursor, cursor + maxLen);
+      let cut = Math.max(
+        win.lastIndexOf(","),
+        win.lastIndexOf(";"),
+        win.lastIndexOf("—"),
+        win.lastIndexOf("–"),
+        win.lastIndexOf(":")
+      );
+      if (cut < maxLen * 0.35) {
+        cut = win.lastIndexOf(" ");
+      }
+      if (cut <= 0) cut = maxLen;
+      else cut += 1;
+
+      const part = text.slice(cursor, cursor + cut).trim();
+      if (part) phrases.push(part);
+      cursor += cut;
+    }
+  };
+
+  let buffer = "";
+  for (const s of rawSentences) {
+    const trimmed = s.trim();
+    if (!trimmed) continue;
+    if (trimmed.length > maxLen) {
+      if (buffer) {
+        phrases.push(buffer);
+        buffer = "";
+      }
+      pushWrapped(trimmed);
+    } else if (!buffer) {
+      buffer = trimmed;
+    } else if (buffer.length + 1 + trimmed.length <= maxLen) {
+      buffer = `${buffer} ${trimmed}`;
+    } else {
+      phrases.push(buffer);
+      buffer = trimmed;
+    }
+  }
+  if (buffer) phrases.push(buffer);
+
+  return phrases;
+}
